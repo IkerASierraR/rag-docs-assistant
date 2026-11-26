@@ -1,0 +1,57 @@
+name: CI / Deploy to Hugging Face Spaces
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: pip install "numpy<2.1" pypdf pytest
+      - name: Run tests
+        run: pytest -q
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_SPACE: ${{ vars.HF_SPACE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check secrets
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
+            echo "::error::Set the HF_TOKEN secret and the HF_SPACE variable (user/space-name) in the repo settings."
+            exit 1
+          fi
+      - name: Deploy to Hugging Face Space
+        run: |
+          pip install huggingface_hub
+          python - <<'EOF'
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          space = os.environ["HF_SPACE"]
+          api.create_repo(space, repo_type="space", space_sdk="gradio", exist_ok=True)
+          api.upload_folder(
+              folder_path=".",
+              repo_id=space,
+              repo_type="space",
+              ignore_patterns=[".git/*", ".github/*", "tests/*", "__pycache__/*", "*.pyc"],
+              commit_message=f"Deploy {os.environ['GITHUB_SHA'][:7]} from GitHub Actions",
+          )
+          print(f"Deployed to https://huggingface.co/spaces/{space}")
+          EOF
