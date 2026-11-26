@@ -17,6 +17,8 @@ short_description: Retrieval-Augmented Generation demo in Python
 A small, fully open-source **Retrieval-Augmented Generation (RAG)** application written in Python.
 Ask questions about a knowledge base (or upload your own `.md`, `.txt`, `.pdf` files) and get answers grounded in the retrieved passages, with sources and similarity scores.
 
+🚀 **Live demo:** https://huggingface.co/spaces/Piker27/rag-docs-assistant
+
 [![CI / Deploy](https://github.com/IkerASierraR/rag-docs-assistant/actions/workflows/deploy.yml/badge.svg)](https://github.com/IkerASierraR/rag-docs-assistant/actions/workflows/deploy.yml)
 
 ## Stack
