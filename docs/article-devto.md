@@ -1,45 +1,48 @@
-Large Language Models are great at writing, but they don't know anything about *your* documents, and sometimes they confidently make things up. **Retrieval-Augmented Generation (RAG)** fixes both problems: before the model answers, we *retrieve* the most relevant passages from a knowledge base and pass them to the model as context.
+Large Language Models write well, but they know nothing about *your* documents, and they sometimes make things up with full confidence. **Retrieval-Augmented Generation (RAG)** addresses both problems. Before the model answers, we *retrieve* the most relevant passages from a knowledge base and give them to the model as context.
 
-In this post I build a complete RAG application in **Python**, 100% open source, no paid API keys, and I deploy it **automatically** to a **public cloud (Hugging Face Spaces)** with **GitHub Actions** on every push.
+In this post I build a complete RAG application with **Python** and JavaScript. It is 100% open source, needs no paid API keys, and is deployed **automatically** to a **public cloud (Hugging Face Spaces)** by **GitHub Actions** on every push.
 
 - 💻 **Repository:** https://github.com/IkerASierraR/rag-docs-assistant
 - 🚀 **Live demo:** https://huggingface.co/spaces/Piker27/rag-docs-assistant
 
 ## What we are building
 
-A "docs assistant": you ask a question, it searches a small knowledge base (or files you upload: `.md`, `.txt`, `.pdf`), and answers using only the retrieved passages. It also shows the sources and their similarity scores so you can verify the answer.
+The app is a docs assistant. You ask a question, it searches a small knowledge base (plus any `.md` / `.txt` files you add), and it answers using only the retrieved passages. It also shows the sources and their similarity scores so you can check the answer.
+
+## Architecture
+
+```
+                 GitHub Actions (on every push)
+ ┌───────────────────────────────────────────────────────────┐
+ │ pytest ─► build_index.py (Python + sentence-transformers) │
+ │            data/*.md ─► chunks ─► embeddings ─► index.json │
+ │        ─► upload web/ + index.json to Hugging Face Space  │
+ └───────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+            Static Space (browser, transformers.js)
+   question ─► MiniLM embedding ─► cosine top-k over index.json
+            ─► prompt(context + question) ─► LaMini-Flan-T5 ─► answer + sources
+```
+
+RAG has two phases, and I split them by where they run:
+
+1. **Indexing (offline, Python, in CI):** load documents, split them into chunks, embed every chunk, and save the vectors.
+2. **Querying (online, in the browser):** embed the question, find the most similar chunks, build a prompt with them, and let a small LLM write a grounded answer.
+
+**Why this split?** Hugging Face Spaces that run a Python server (Gradio/Docker) now require a PRO subscription, while **static Spaces are free**. I build the index in Python during the pipeline and run inference in the browser with **transformers.js**. Both sides use the *same* embedding model, `all-MiniLM-L6-v2`, so the vectors are directly comparable.
 
 | Piece | Choice |
 |---|---|
-| Language | Python 3.11 |
-| UI | Gradio |
-| Embeddings | `sentence-transformers/all-MiniLM-L6-v2` |
-| Vector store | In-memory NumPy matrix (cosine similarity) |
-| LLM | `google/flan-t5-base` (runs on CPU) |
+| Indexing | Python 3.11 + `sentence-transformers/all-MiniLM-L6-v2` |
+| Vector store | JSON + cosine similarity |
+| Generator | `LaMini-Flan-T5-248M` in the browser (transformers.js) |
 | CI/CD | GitHub Actions |
-| Cloud | Hugging Face Spaces |
+| Cloud | Hugging Face Spaces (static, free) |
 
-## The RAG pipeline in one picture
+## 1. Chunking (Python, `rag.py`)
 
-```
-documents ─► chunk ─► embed ─► vector store
-                                    │
-question ─► embed ─► top-k search ──┘
-                         │
-                         ▼
-        prompt(context + question) ─► LLM ─► answer + sources
-```
-
-There are two phases:
-
-1. **Indexing (offline):** load documents → split into chunks → turn each chunk into an embedding vector → store the vectors.
-2. **Querying (online):** embed the question → find the most similar chunks → build a prompt with those chunks → let the LLM generate a grounded answer.
-
-Let's go through the code in `rag.py`.
-
-## 1. Chunking
-
-Embedding models work best on short, focused passages, and LLMs have a limited context window, so we split documents into ~500-character chunks with 100 characters of overlap (so a sentence cut at a boundary still appears whole in some chunk). We split on sentence/paragraph boundaries when possible:
+Embedding models work best on short, focused passages, and LLMs have a limited context window. So I split documents into chunks of about 500 characters, with 100 characters of overlap. The overlap means a sentence cut at a boundary still appears whole in some chunk:
 
 ```python
 def chunk_text(text: str, chunk_size: int = 500, overlap: int = 100) -> List[str]:
@@ -64,16 +67,11 @@ def chunk_text(text: str, chunk_size: int = 500, overlap: int = 100) -> List[str
     return chunks
 ```
 
-## 2. Embeddings + a tiny vector store
+## 2. Embeddings and a tiny vector store
 
-An embedding is a vector that represents the meaning of a text. I use `all-MiniLM-L6-v2` (384 dimensions, fast on CPU). For a small knowledge base you don't need a vector database: if we **normalize** every vector, cosine similarity is just a dot product, and one matrix-vector multiplication scores all chunks at once.
+An embedding is a vector that represents the meaning of a text. `all-MiniLM-L6-v2` produces 384-dimensional vectors and is fast on a CPU. A small knowledge base doesn't need a vector database. If every vector is **normalized**, cosine similarity is just a dot product, and one matrix-vector multiplication scores all chunks at once:
 
 ```python
-def _normalize(v: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(v, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return v / norms
-
 @dataclass
 class VectorStore:
     embed: Embedder
@@ -92,67 +90,73 @@ class VectorStore:
         return [RetrievedChunk(self.chunks[i], float(scores[i])) for i in top]
 ```
 
-When the project grows, you can swap this class for FAISS, Chroma, Qdrant or pgvector without touching the rest of the pipeline.
+## 3. Building the index in the pipeline (`build_index.py`)
 
-## 3. A grounded prompt
-
-The key to reducing hallucinations is to tell the model to use **only** the context and to admit when it doesn't know:
+The CI job runs this script and writes every chunk with its embedding to `web/index.json`:
 
 ```python
-PROMPT_TEMPLATE = (
-    "Answer the question using only the context below. "
-    "If the answer is not in the context, say \"I don't know\".\n\n"
-    "Context:\n{context}\n\n"
-    "Question: {question}\n"
-    "Answer:"
-)
+rag = RAGPipeline()                      # loads sentence-transformers lazily
+n = rag.index(sorted(DATA_DIR.glob("*")))
+payload = {
+    "model": EMBED_MODEL,
+    "dim": int(rag.store.matrix.shape[1]),
+    "chunks": [
+        {"source": c.source, "index": c.index, "text": c.text,
+         "embedding": [round(float(x), 5) for x in vec]}
+        for c, vec in zip(rag.store.chunks, rag.store.matrix)
+    ],
+}
+OUT.write_text(json.dumps(payload), encoding="utf-8")
 ```
 
-## 4. Generation
+The knowledge base is always in sync with the repository: edit a Markdown file in `data/`, push, and the index is rebuilt.
 
-For the generator I use `google/flan-t5-base`, an instruction-tuned model (~250M parameters) that runs on the free CPU hardware of Hugging Face Spaces, so no API key is needed. Models are loaded lazily, and the embedder and generator are injectable, which makes the pipeline easy to test:
+## 4. Retrieval and generation in the browser (`web/app.js`)
 
-```python
-class RAGPipeline:
-    def __init__(self, embed=None, generate=None):
-        self._embed, self._generate = embed, generate
-        self.store = VectorStore(embed=self.embed)
+transformers.js runs ONNX versions of Hugging Face models directly in the browser. With `pooling: "mean"` and `normalize: true`, `Xenova/all-MiniLM-L6-v2` produces the same vectors as sentence-transformers:
 
-    def generate(self, prompt: str) -> str:
-        if self._generate is None:
-            from transformers import pipeline
-            gen = pipeline("text2text-generation", model="google/flan-t5-base")
-            self._generate = lambda p: gen(p, max_new_tokens=200)[0]["generated_text"]
-        return self._generate(prompt)
+```js
+import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2";
 
-    def ask(self, question: str, k: int = 4):
-        retrieved = self.store.search(question, k=k)
-        answer = self.generate(build_prompt(question, retrieved)).strip()
-        return answer, retrieved
+const embedder  = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2");
+const generator = await pipeline("text2text-generation", "Xenova/LaMini-Flan-T5-248M");
+
+async function embed(text) {
+  const out = await embedder(text, { pooling: "mean", normalize: true });
+  return Float32Array.from(out.data);
+}
+
+function search(qvec, k) {
+  return store
+    .map((c) => ({ c, score: dot(c.embedding, qvec) }))   // cosine = dot (normalized)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, k);
+}
 ```
 
-Want a bigger model? Replace `generate` with a call to any LLM API (OpenAI, Claude, Gemini, a local Ollama…) and the rest stays the same.
+## 5. A grounded prompt
 
-## 5. The web UI (Gradio)
+To reduce hallucinations, the prompt tells the model to use **only** the context and to admit when it doesn't know:
 
-`app.py` indexes the `data/` folder at startup and exposes a question box, a top-k slider, the answer, the sources, and an upload widget to add your own documents at runtime:
+```js
+function buildPrompt(question, hits) {
+  const context = hits.map((h) => h.c.text).join("\n---\n");
+  return `Answer the question using only the context below. ` +
+         `If the answer is not in the context, say "I don't know".\n\n` +
+         `Context:\n${context}\n\nQuestion: ${question}\nAnswer:`;
+}
 
-```python
-rag = RAGPipeline()
-rag.index(sorted(DATA_DIR.glob("*")))
-
-def answer(question, top_k):
-    text, retrieved = rag.ask(question, k=int(top_k))
-    sources = "\n\n".join(
-        f"**{r.chunk.source}** (score {r.score:.2f})\n> {r.chunk.text[:300]}..."
-        for r in retrieved
-    )
-    return text, sources
+const hits = search(await embed(question), k);
+const out = await generator(buildPrompt(question, hits), { max_new_tokens: 200 });
 ```
 
-## 6. Tests that run in one second
+You can also upload your own `.md` / `.txt` files. They are chunked and embedded in the browser and added to the same in-memory store.
 
-Downloading models in CI is slow, so the unit tests inject a fake bag-of-words embedder. We still test chunking, ranking, prompt building and the full pipeline:
+> The repo also includes `app.py`, a **Gradio** UI that runs the whole pipeline in Python (`flan-t5-base` as the generator), for local use or for any host that runs Python servers.
+
+## 6. Tests that run in a second
+
+Downloading models in CI is slow, so the unit tests inject a fake bag-of-words embedder. They still cover chunking, ranking, prompt building, and the full pipeline:
 
 ```python
 VOCAB = ["rag", "retrieval", "cloud", "deploy", "chunk", "vector", "pizza"]
@@ -167,9 +171,9 @@ def test_vector_store_returns_most_similar_first():
     assert store.search("how do we deploy to the cloud?", k=1)[0].chunk.source == "a"
 ```
 
-## 7. Automated deployment: GitHub Actions → Hugging Face Spaces
+## 7. Automated deployment: GitHub Actions to Hugging Face Spaces
 
-Every push to `main` runs two jobs: **test**, then **deploy** (only if the tests pass). The deploy job uses the `huggingface_hub` library to create the Space if needed and upload the code; Hugging Face then builds the container and starts the app.
+Every push to `main` runs **test** and then **deploy**. The deploy job only runs if the tests pass. It installs CPU-only PyTorch, builds the index, and uploads the static site with `huggingface_hub`:
 
 ```yaml
 name: CI / Deploy to Hugging Face Spaces
@@ -199,46 +203,39 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - run: |
-          pip install huggingface_hub
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install sentence-transformers "huggingface_hub<1.0"
+      - run: python build_index.py
+      - run: |
           python - <<'EOF'
           import os
           from huggingface_hub import HfApi
           api = HfApi(token=os.environ["HF_TOKEN"])
           space = os.environ["HF_SPACE"]
-          api.create_repo(space, repo_type="space", space_sdk="gradio", exist_ok=True)
-          api.upload_folder(folder_path=".", repo_id=space, repo_type="space",
-                            ignore_patterns=[".git/*", ".github/*", "tests/*"])
+          api.create_repo(space, repo_type="space", space_sdk="static", exist_ok=True)
+          api.upload_folder(folder_path="web", repo_id=space, repo_type="space")
           EOF
 ```
 
-Hugging Face reads the Space configuration from the YAML header of `README.md`:
-
-```yaml
----
-title: RAG Docs Assistant
-sdk: gradio
-sdk_version: 5.9.1
-python_version: "3.11"
-app_file: app.py
----
-```
+The Space reads its configuration from the YAML header of `web/README.md` (`sdk: static`, `app_file: index.html`).
 
 One-time setup:
 
 1. Create a Hugging Face **write** token.
-2. In GitHub → *Settings → Secrets and variables → Actions*, add the secret `HF_TOKEN` and the variable `HF_SPACE` (`your-user/rag-docs-assistant`).
-3. Push. That's it, no credentials in the code.
+2. In GitHub, go to *Settings → Secrets and variables → Actions*. Add the secret `HF_TOKEN` and the variable `HF_SPACE` (`your-user/rag-docs-assistant`).
+3. Push. No credentials live in the code.
+
+A lesson from the deployment: my first version deployed a Gradio (Python server) Space, and the API answered **402 Payment Required**. Reading the CI log quickly showed that only static Spaces stay free, and that's what led to this architecture.
 
 ## Result
 
-Ask *"Why do we split documents into chunks?"* and the app retrieves the chunking passage from the knowledge base, answers from it, and shows the source with its similarity score. Upload your own PDF and you can chat with it in seconds.
+Ask *"Why do we split documents into chunks?"*. The app retrieves the chunking passage from the knowledge base, answers from it, and shows the source with its similarity score. The first visit downloads the models (about 150 MB), and the browser caches them after that.
 
 ## Ideas to improve it
 
-- Swap the NumPy store for FAISS or pgvector for large corpora.
-- Use a stronger LLM through an API for richer answers.
+- Swap the JSON index for FAISS, pgvector, or Qdrant for large corpora.
+- Use a stronger LLM through an API (OpenAI, Claude, Gemini, Ollama) for richer answers.
 - Add a re-ranker (cross-encoder) after retrieval.
-- Persist the index so uploads survive restarts.
-- Evaluate retrieval quality with a small labeled question set.
+- Evaluate retrieval quality with a small labeled set of questions.
 
-The full code is in the repo: https://github.com/IkerASierraR/rag-docs-assistant. Feel free to fork it and try it with your own documents. Thanks for reading! 🙌
+The full code is in the repo: https://github.com/IkerASierraR/rag-docs-assistant. Fork it and try it with your own documents. Thanks for reading! 🙌
