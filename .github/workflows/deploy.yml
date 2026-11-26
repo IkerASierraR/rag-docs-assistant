@@ -31,26 +31,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
       - name: Check secrets
         run: |
           if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
             echo "::error::Set the HF_TOKEN secret and the HF_SPACE variable (user/space-name) in the repo settings."
             exit 1
           fi
-      - name: Deploy to Hugging Face Space
+      - name: Install indexing dependencies (CPU-only torch)
         run: |
-          pip install huggingface_hub
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "sentence-transformers==3.3.1" "transformers==4.46.3" "numpy<2.1" pypdf "huggingface_hub<1.0"
+      - name: Build the vector index (Python + sentence-transformers)
+        run: python build_index.py
+      - name: Deploy static Space to Hugging Face
+        run: |
           python - <<'EOF'
           import os
           from huggingface_hub import HfApi
           api = HfApi(token=os.environ["HF_TOKEN"])
           space = os.environ["HF_SPACE"]
-          api.create_repo(space, repo_type="space", space_sdk="gradio", exist_ok=True)
+          api.create_repo(space, repo_type="space", space_sdk="static", exist_ok=True)
           api.upload_folder(
-              folder_path=".",
+              folder_path="web",
               repo_id=space,
               repo_type="space",
-              ignore_patterns=[".git/*", ".github/*", "tests/*", "__pycache__/*", "*.pyc"],
               commit_message=f"Deploy {os.environ['GITHUB_SHA'][:7]} from GitHub Actions",
           )
           print(f"Deployed to https://huggingface.co/spaces/{space}")
